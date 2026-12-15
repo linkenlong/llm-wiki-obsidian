@@ -25,7 +25,7 @@ ENHANCED_RULE_RE = re.compile(
 
 WIKI_CONTENT_TRIGGER_RE = re.compile(
     r"(\d+(?:\.\d+)?\s*(?:%|分|岁|分钟|min|小时|h|日|天|周|月|年|工作日|cm|ml|mmHg|次|台|例|人|个|项)"
-    r"|≥|≤|>|<|第[一二三四五六七八九十百0-9]+条|分子|分母|排除|不适用|除外|一票否决)",
+    r"|≥|≤|>|<|第[一二三四五六七八九十百0-9]+条|分子|分母|包括|排除|不适用|除外|一票否决)",
     re.IGNORECASE,
 )
 
@@ -54,21 +54,53 @@ def _strip_wiki_markup_for_verify(text: str) -> str:
     return cleaned
 
 
+def _normalize_claims(text: str) -> str:
+    norm = _strip_wiki_markup_for_verify(text).replace("²", "2").replace("％", "%")
+    for op, aliases in (
+        ("≥", r">=|不低于|不少于|大于等于|至少"),
+        ("≤", r"<=|不高于|不超过|小于等于|至多"),
+        (">", r"高于|大于|超过"),
+        ("<", r"低于|小于|少于"),
+    ):
+        norm = re.sub(rf"(?:{aliases})(?=\s*\d)", op, norm)
+    return norm
+
+
 def extract_verifiable_tokens(text: str) -> set[str]:
     """Extract normalized quantitative thresholds, ranges, years, and exclusion tokens."""
-    norm = _strip_wiki_markup_for_verify(text).replace("²", "2")
+    norm = _normalize_claims(text)
     tokens: set[str] = set()
     for m in CLAIM_TOKEN_RE.finditer(norm):
         tokens.add(re.sub(r"\s+", "", m.group(0)))
-    for m in re.finditer(r"(?:>=|<=|>|<|≥|≤)?\d+(?:\.\d+)?", norm):
-        tokens.add(m.group(0))
+    for m in re.finditer(r"[><≥≤]\s*\d+(?:\.\d+)?\s*%?|每[日天周月年]\s*\d+\s*次", norm):
+        tokens.add(re.sub(r"\s+", "", m.group(0)))
+    tokens.update(re.findall(r"\d+(?:\.\d+)?", norm))
     return tokens
+
+
+def _claim_relations(text: str) -> set[tuple[str, str]]:
+    """Only bind values to explicit labels within one short clause."""
+    relations = set()
+    for clause in re.split(r"[,，。；;\n、]", _normalize_claims(text)):
+        clause = re.sub(r"\s+", "", clause)
+        role = re.search(r"(分子|分母)(?:为|是|[：:])(.+)$", clause)
+        inclusion = re.search(r"(不?包括)(?:[：:])?(.+)$", clause)
+        metric = re.fullmatch(r"([\u4e00-\u9fffA-Za-z]{1,24})[：:]?([≥≤<>]?\d+(?:\.\d+)?(?:分钟|小时|天|日|次|%))", clause)
+        for match in (role, inclusion, metric):
+            if match:
+                relations.add((match[1], match[2]))
+    return relations
 
 
 def verify_wiki_against_extracted(wiki_text: str, ext_texts: list[str]) -> dict[str, Any]:
     """Deterministically check whether numeric/unit/year/exclusion claims in wiki exist in extracted sources."""
-    if not ext_texts:
-        return {"drift_detected": False, "unsupported_wiki_tokens": [], "exclusion_conflict": False}
+    if not any(text.strip() for text in ext_texts):
+        return {
+            "status": "insufficient_evidence",
+            "drift_detected": False,
+            "unsupported_wiki_tokens": [],
+            "exclusion_conflict": False,
+        }
 
     meta, wiki_body = parse_frontmatter(wiki_text)
     summary_text = str(meta.get("summary") or "").strip() if meta else ""
@@ -82,7 +114,7 @@ def verify_wiki_against_extracted(wiki_text: str, ext_texts: list[str]) -> dict[
         t
         for t in wiki_tokens
         if re.search(
-            r"(%|分钟|min|小时|h|日|天|年版?|岁|cm|mmHg|-|~|～|全部住院|涵盖全部|包括全部)",
+            r"([><≥≤%]|分钟|min|小时|h|日|天|年版?|岁|cm|mmHg|次|-|~|～|全部住院|涵盖全部|包括全部)",
             t,
             re.IGNORECASE,
         )
@@ -93,8 +125,26 @@ def verify_wiki_against_extracted(wiki_text: str, ext_texts: list[str]) -> dict[
     exclusion_conflict = ("不包括" in src_joined) and ("不包括" not in body_text) and (
         "涵盖全部" in body_text or "包括全部" in body_text
     )
+    source_pairs = _claim_relations(src_joined)
+    wiki_pairs = _claim_relations(body_text)
+    unresolved = wiki_pairs - source_pairs
+    opposite = {"包括": "不包括", "不包括": "包括", "分子": "分母", "分母": "分子"}
+    for label, value in sorted(unresolved):
+        if label in opposite:
+            if (opposite[label], value) in source_pairs:
+                if label in ("包括", "不包括"):
+                    exclusion_conflict = True
+                unsupported.append(label + value)
+        elif any(key == label for key, _ in source_pairs):
+            unsupported.append(label + value)
+
+    drift = bool(unsupported) or exclusion_conflict
+    status = "no_drift_detected"
+    if unresolved or not (high_signal_wiki or wiki_pairs):
+        status = "needs_review"
     return {
-        "drift_detected": bool(unsupported) or exclusion_conflict,
+        "status": "conflict" if drift else status,
+        "drift_detected": drift,
         "unsupported_wiki_tokens": unsupported[:8],
         "exclusion_conflict": exclusion_conflict,
     }
@@ -109,61 +159,118 @@ def _parse_inline_locators(text: str) -> list[tuple[str, int | None]]:
     return locs
 
 
+def _source_key(value: str) -> str:
+    return Path(value.strip().replace("\\", "/")).as_posix()
+
+
+def _source_targets(text: str, sources: list[str]) -> dict[str, set[int]]:
+    """Resolve locator hints within one wiki page, never across search results."""
+    targets: dict[str, set[int]] = {s: set() for s in sources}
+    for hint, page in _parse_inline_locators(text):
+        if page is None:
+            continue
+        hint = _source_key(hint)
+        matches = [s for s in targets if hint in (s, Path(s).name, Path(s).stem)]
+        if len(matches) == 1:
+            targets[matches[0]].add(page)
+        else:
+            # An ambiguous or unknown locator cannot justify a whole-document fallback.
+            return {}
+    return targets
+
+
 def _lookup_extracted_by_source(
     vault: Path,
     src_names: set[str],
-    target_pages: dict[str, list[int]],
-) -> list[dict[str, Any]]:
-    hits: list[dict[str, Any]] = []
-    ext_dir = vault / "raw" / "extracted"
-    if not ext_dir.is_dir() or not src_names:
+) -> dict[str, tuple[str, str]]:
+    """Keep only unambiguous caches keyed by their complete vault-relative source path."""
+    hits: dict[str, tuple[str, str]] = {}
+    ambiguous: set[str] = set()
+    if not src_names:
         return hits
-
-    for ef in sorted(ext_dir.glob("*.md")):
-        raw = read_text_utf8(ef)
-        meta, body = parse_frontmatter(raw)
-        sf = Path(str(meta.get("source_file") or "")).name
-        if sf not in src_names:
+    for ef in sorted((vault / "raw" / "extracted").glob("*.md")):
+        meta, body = parse_frontmatter(read_text_utf8(ef))
+        source = _source_key(str(meta.get("source_file") or ""))
+        if source not in src_names:
             continue
-        rel_ef = rel_posix(ef, vault)
-        pages_wanted = target_pages.get(sf, [])
-        if pages_wanted:
-            markers = list(re.finditer(r"<!--\s*page\s+(\d+)\s*-->", body))
-            for i, m in enumerate(markers):
-                pno = int(m.group(1))
-                if pno in pages_wanted:
-                    end = markers[i + 1].start() if i + 1 < len(markers) else len(body)
-                    piece = body[m.end() : end].strip()
-                    hits.append({
-                        "source": sf,
-                        "page": pno,
-                        "path": f"{rel_ef}#p{pno}",
-                        "text": piece,
-                    })
-        else:
-            hits.append({
-                "source": sf,
-                "page": None,
-                "path": rel_ef,
-                "text": body[:4000],
-            })
+        if source in hits:
+            ambiguous.add(source)
+        hits[source] = (rel_posix(ef, vault), body)
+    for source in ambiguous:
+        del hits[source]
     return hits
 
 
-def _extract_page_snippet(vault: Path, ext_card: dict[str, Any]) -> tuple[str, int | None, str]:
-    c_path = str(ext_card.get("path", ""))
-    base_ext = c_path.split("#", 1)[0]
-    abs_ext = vault / base_ext
-    if not abs_ext.is_file():
-        return str(ext_card.get("title", "")), ext_card.get("page"), str(ext_card.get("snippet", ""))
-    em, eb = parse_frontmatter(read_text_utf8(abs_ext))
-    sf = Path(str(em.get("source_file") or ext_card.get("title") or base_ext)).name
-    pg = ext_card.get("page")
-    if pg is not None:
-        m = re.search(rf"<!--\s*page\s+{int(pg)}\s*-->\s*(.*?)(?=<!--\s*page\s+\d+\s*-->|\Z)", eb, re.DOTALL)
-        if m:
-            return sf, int(pg), m.group(1).strip()
-    return sf, pg, str(ext_card.get("snippet", "")) + "\n" + eb[:3000]
+def _page_evidence(
+    targets: dict[str, set[int]],
+    caches: dict[str, tuple[str, str]],
+    search_cards: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    evidence = []
+    missing = []
+    for source, pages in targets.items():
+        if source not in caches:
+            missing.append(source)
+            continue
+        path, body = caches[source]
+        if pages:
+            chunks = re.split(r"<!--\s*page\s+(\d+)\s*-->", body)
+            by_page = dict(zip(chunks[1::2], chunks[2::2]))
+            for page in sorted(pages):
+                piece = by_page.get(str(page), "").strip().removesuffix("---").strip()
+                if not piece:
+                    missing.append(f"{source}#p{page}")
+                    continue
+                evidence.append({
+                    "path": f"{path}#p{page}",
+                    "source": source,
+                    "page": page,
+                    "channel": "direct_locator",
+                    "text": piece,
+                })
+        elif body.strip():
+            # Use search to choose the preview, but compare against the current cache
+            # rather than potentially stale snippets from the search database.
+            card = next((c for c in search_cards if c["path"].split("#", 1)[0] == path), None)
+            snippet = card["snippet"].strip("…") if card else ""
+            if snippet not in body:
+                snippet = ""
+            evidence.append({
+                "path": path,
+                "source": source,
+                "page": None,
+                "channel": "extracted_search" if snippet else "direct_locator",
+                "text": body,
+                "preview": snippet or body,
+            })
+        else:
+            missing.append(source)
+    return evidence, missing
+
+
+def _verify_page(text: str, evidence: list[dict[str, Any]]) -> dict[str, Any]:
+    result = verify_wiki_against_extracted(text, [item["text"] for item in evidence])
+    if len(evidence) < 2 or result["drift_detected"]:
+        return result
+
+    # A value from another cited page must not mask a contradiction in this sentence.
+    sources = sorted({item["source"] for item in evidence})
+    _, body = parse_frontmatter(text)
+    for sentence in re.split(r"[。；\n]", body):
+        locators = _parse_inline_locators(sentence)
+        if len(locators) != 1 or locators[0][1] is None:
+            continue
+        targets = _source_targets(sentence, sources)
+        scoped = [
+            item["text"] for item in evidence
+            if item["page"] in targets.get(item["source"], set())
+        ]
+        check = verify_wiki_against_extracted(sentence, scoped)
+        if check["drift_detected"]:
+            return check
+    # Other statements, including summaries, may lack an unambiguous locator.
+    result["status"] = "needs_review"
+    return result
 
 
 def append_review_conflict(
@@ -285,6 +392,8 @@ def two_stage_verify_search(
         wiki_res["verification"] = {
             "mode": verify_mode,
             "triggered": False,
+            "status": "not_checked",
+            "checks": [],
             "reason": None,
             "primary_evidence": [],
             "conflicts": [],
@@ -302,21 +411,15 @@ def two_stage_verify_search(
     if wiki_content_hit:
         reasons.append("wiki_numeric_clause")
 
-    # Stage 2a: Direct source & [filename#pN] lookup from top-2 wiki pages
-    src_names: set[str] = set()
-    target_pages: dict[str, list[int]] = {}
-    for _, txt, meta in top_wiki_texts:
-        for s in meta.get("sources") or []:
-            src_names.add(Path(str(s)).name)
-        for sh, pno in _parse_inline_locators(txt):
-            for sn in src_names:
-                if sh in sn or sn.startswith(sh):
-                    if pno is not None:
-                        target_pages.setdefault(sn, []).append(pno)
+    targets_by_page = {}
+    for wp, txt, meta in top_wiki_texts:
+        sources = meta.get("sources")
+        if not isinstance(sources, list):
+            sources = []
+        paths = [_source_key(s) for s in sources if isinstance(s, str) and s.strip()]
+        targets_by_page[wp] = _source_targets(txt, paths)
+    caches = _lookup_extracted_by_source(vault, {s for targets in targets_by_page.values() for s in targets})
 
-    direct_hits = _lookup_extracted_by_source(vault, src_names, target_pages)
-
-    # Stage 2b: Fallback extracted hybrid search
     ext_res = hybrid_search(
         vault,
         query,
@@ -329,61 +432,38 @@ def two_stage_verify_search(
         model_name=model_name,
     )
 
-    seen_ev: set[str] = set()
     primary_evidence: list[dict[str, Any]] = []
-    texts_by_source: dict[str, list[str]] = {}
-    all_ext_texts: list[str] = []
-
-    for dh in direct_hits:
-        key = dh["path"]
-        if key not in seen_ev:
-            seen_ev.add(key)
-            primary_evidence.append({
-                "path": dh["path"],
-                "source": dh["source"],
-                "page": dh["page"],
-                "channel": "direct_locator",
-                "excerpt": dh["text"][:400],
-            })
-        texts_by_source.setdefault(dh["source"], []).append(dh["text"])
-        all_ext_texts.append(dh["text"])
-
-    for card in ext_res["results"]:
-        sf, pg, full_txt = _extract_page_snippet(vault, card)
-        key = card["path"]
-        if key not in seen_ev:
-            seen_ev.add(key)
-            primary_evidence.append({
-                "path": card["path"],
-                "source": sf,
-                "page": pg,
-                "channel": "extracted_search",
-                "excerpt": full_txt[:400],
-            })
-        texts_by_source.setdefault(sf, []).append(full_txt)
-        all_ext_texts.append(full_txt)
-
-    # Deterministic drift verification per top-2 wiki page against its own extracted sources
     conflicts: list[dict[str, Any]] = []
     review_records: list[dict[str, Any]] = []
-    for wp, txt, meta in top_wiki_texts:
-        wiki_srcs = [Path(str(s)).name for s in (meta.get("sources") or [])]
-        matched_texts: list[str] = []
-        for ws in wiki_srcs:
-            matched_texts.extend(texts_by_source.get(ws, []))
-        if not matched_texts:
-            matched_texts = all_ext_texts
-        ver = verify_wiki_against_extracted(txt, matched_texts)
+    checks: list[dict[str, Any]] = []
+    for wp, txt, _ in top_wiki_texts:
+        targets = targets_by_page[wp]
+        wiki_srcs = list(targets)
+        evidence, missing = _page_evidence(targets, caches, ext_res["results"])
+        for item in evidence:
+            primary_evidence.append({
+                "wiki_page": wp,
+                "path": item["path"],
+                "source": Path(item["source"]).name,
+                "source_path": item["source"],
+                "page": item["page"],
+                "channel": item["channel"],
+                "excerpt": item.get("preview", item["text"])[:400],
+            })
+        # Partial coverage does not establish a contradiction.
+        ver = _verify_page(txt, [] if missing else evidence)
+        checks.append({"wiki_page": wp, "status": ver["status"], "missing": missing})
         if ver["drift_detected"]:
             conflict_item = {
                 "wiki_page": wp,
                 "unsupported_wiki_tokens": ver["unsupported_wiki_tokens"],
                 "exclusion_conflict": ver["exclusion_conflict"],
-                "sources": wiki_srcs,
+                "sources": [Path(s).name for s in wiki_srcs],
+                "source_paths": wiki_srcs,
             }
             conflicts.append(conflict_item)
             if record_review:
-                src_loc = ", ".join(str(s) for s in (meta.get("sources") or wiki_srcs))
+                src_loc = ", ".join(wiki_srcs)
                 desc = (
                     f"问答回源核验发现笔记 `{wp}` 与原始提取文本存在潜在漂移："
                     f"未在命中原文找到的阈值/条款={ver['unsupported_wiki_tokens']}"
@@ -398,9 +478,13 @@ def two_stage_verify_search(
                 )
                 review_records.append(rec)
 
+    statuses = {check["status"] for check in checks} or {"insufficient_evidence"}
+    priority = ("conflict", "insufficient_evidence", "needs_review", "no_drift_detected")
     wiki_res["verification"] = {
         "mode": verify_mode,
         "triggered": True,
+        "status": next(status for status in priority if status in statuses),
+        "checks": checks,
         "reasons": reasons,
         "primary_evidence": primary_evidence[:6],
         "conflicts": conflicts,

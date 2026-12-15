@@ -155,3 +155,118 @@ def test_review_conflict_dedup_exact_title_no_substring_swallow(tmp_path: Path) 
     assert r1["recorded"] is True
     assert r2["recorded"] is True
     assert r3["recorded"] is False
+
+
+def test_threshold_direction_and_frequency() -> None:
+    for wiki, source in [
+        ("达标率≤90%", "达标率>= 90%"),
+        ("评分>5", "评分≥5"),
+        ("每月5次", "每月3次"),
+        ("每周3次", "每月3次"),
+        ("达标率低于90%", "达标率不低于90%"),
+    ]:
+        assert verify_wiki_against_extracted(wiki, [source])["drift_detected"], wiki
+    for wiki, source in [
+        ("达标率≥90%", "达标率不低于 90％"),
+        ("达标率≤90%", "达标率 <= 90%"),
+        ("每月3次", "每月 3 次"),
+    ]:
+        assert not verify_wiki_against_extracted(wiki, [source])["drift_detected"], wiki
+
+
+def test_reversed_claims_need_matching_context() -> None:
+    for wiki, source in [
+        ("分子为乙，分母为甲", "分子为甲，分母为乙"),
+        ("甲10分钟，乙20分钟", "甲20分钟，乙10分钟"),
+        ("不包括甲", "包括甲"),
+        ("包括甲", "不包括甲"),
+    ]:
+        assert verify_wiki_against_extracted(wiki, [source])["drift_detected"], wiki
+        assert not verify_wiki_against_extracted(wiki, [wiki])["drift_detected"]
+    assert not verify_wiki_against_extracted("包括甲", ["不包括乙"])["drift_detected"]
+    assert verify_wiki_against_extracted("分子为甲", ["另见附表"])["status"] == "needs_review"
+
+
+def test_absent_evidence_is_not_a_successful_check() -> None:
+    for evidence in ([], ["  ", "\n"]):
+        result = verify_wiki_against_extracted("达标率≥90%", evidence)
+        assert result["status"] == "insufficient_evidence"
+        assert not result["drift_detected"]
+    assert verify_wiki_against_extracted("详见附件", ["附录"])["status"] == "needs_review"
+
+
+def test_cli_isolates_sources_and_cited_pages(tmp_path: Path) -> None:
+    for folder in ("wiki/concepts", "raw/sources", "raw/extracted"):
+        (tmp_path / folder).mkdir(parents=True)
+    (tmp_path / "wiki/SCHEMA.md").write_text("# SCHEMA", encoding="utf-8")
+    for version, content in [
+        ("old", "<!-- page 1 -->\n测试指标≥90%"),
+        ("new", "<!-- page 1 -->\n测试指标≥80%\n<!-- page 2 -->\n测试指标≥90%"),
+    ]:
+        write_text_atomic(
+            tmp_path / f"raw/extracted/{version}.md",
+            render_frontmatter({"source_file": f"raw/sources/{version}/policy.pdf"}, content),
+        )
+
+    def verify(version: str, page: int) -> dict:
+        write_text_atomic(
+            tmp_path / "wiki/concepts/指标.md",
+            render_frontmatter(
+                {"title": "测试指标", "type": "concept", "sources": [f"raw/sources/{version}/policy.pdf"]},
+                f"测试指标≥90% [policy.pdf#p{page}]",
+            ),
+        )
+        update_search_index(tmp_path, use_vector=False, rebuild=True)
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "wiki_cli.py"), "--vault", str(tmp_path),
+             "verify", "测试指标", "--no-vector", "--json"],
+            capture_output=True, text=True, encoding="utf-8", check=True,
+        )
+        return json.loads(proc.stdout)["verification"]
+
+    result = verify("new", 1)
+    assert result["drift_detected"]
+    assert [e["path"] for e in result["primary_evidence"]] == ["raw/extracted/new.md#p1"]
+    assert verify("new", 2)["status"] == "no_drift_detected"
+    for version, page in [("missing", 1), ("new", 3)]:
+        missing = verify(version, page)
+        assert missing["status"] == "insufficient_evidence"
+        assert not missing["primary_evidence"]
+        assert not missing["conflicts"]
+
+
+def test_ambiguous_support_and_multi_source_claims(tmp_path: Path) -> None:
+    assert verify_wiki_against_extracted("甲≥90%，乙≥80%", ["甲≥80%，乙≥90%"])["drift_detected"]
+    assert not verify_wiki_against_extracted("每月3次", ["每月三次，每月 3 次"])["drift_detected"]
+    for folder in ("wiki/concepts", "raw/sources", "raw/extracted"):
+        (tmp_path / folder).mkdir(parents=True)
+    sources = ["raw/sources/a.pdf", "raw/sources/b.pdf"]
+    for name, source, value in zip(("a", "b"), sources, (80, 90)):
+        write_text_atomic(
+            tmp_path / f"raw/extracted/{name}.md",
+            render_frontmatter({"source_file": source}, f"<!-- page 1 -->\n指标≥{value}%"),
+        )
+    write_text_atomic(
+        tmp_path / "wiki/concepts/指标.md",
+        render_frontmatter({"title": "指标", "sources": sources},
+                           "指标≥90% [a.pdf#p1]。指标≥80% [b.pdf#p1]。"),
+    )
+    result = two_stage_verify_search(tmp_path, "指标", verify_mode="always", use_vector=False)
+    assert result["verification"]["status"] == "conflict"
+
+
+def test_auto_checks_inclusion_without_numbers(tmp_path: Path) -> None:
+    for folder in ("wiki/concepts", "raw/extracted"):
+        (tmp_path / folder).mkdir(parents=True)
+    source = "raw/sources/policy.md"
+    write_text_atomic(
+        tmp_path / "wiki/concepts/适用范围.md",
+        render_frontmatter({"title": "适用范围", "sources": [source]}, "不包括临时人员"),
+    )
+    write_text_atomic(
+        tmp_path / "raw/extracted/policy.md",
+        render_frontmatter({"source_file": source}, "包括临时人员"),
+    )
+    result = two_stage_verify_search(tmp_path, "适用范围", use_vector=False)
+    assert result["verification"]["status"] == "conflict"
+    assert result["verification"]["conflicts"][0]["exclusion_conflict"]

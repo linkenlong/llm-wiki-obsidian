@@ -80,6 +80,20 @@
 
 ---
 
+## 如何解读回源核验
+
+`search --scope wiki --verify auto` 按规则触发，`verify` 强制触发。两者最多核对前两张 Wiki 卡片。先读 `verification.status` 和逐页的 `verification.checks`，不能单凭 `drift_detected: false` 判定内容正确。
+
+| 状态 | 含义 |
+| --- | --- |
+| `conflict` | 检出潜在冲突。请核查原文，可用 `--record-review` 登记 |
+| `insufficient_evidence` | 未找到可核对页面、来源路径不明确、缓存缺失或引用页不完整。请补齐证据 |
+| `needs_review` | 有提取文本，但规则无法明确判断或存在多段证据。请逐条核对 |
+| `no_drift_detected` | 可检查的词项未发现差异，仍需核对上下文 |
+| `not_checked` | 本次自动核验未触发 |
+
+汇总按表中先后顺序取优先级最高的状态。来源按 Vault 相对路径匹配，显式页码只使用对应页。同名文件可用 `[raw/sources/版本/文件.pdf#p7]` 区分。规则可识别部分阈值、频率、分子分母和包含关系，无法验证任意公式、否定句或法条语义。核验使用现有提取缓存，请确保其与原件版本一致。
+
 ## 常用维护命令
 
 ```powershell
