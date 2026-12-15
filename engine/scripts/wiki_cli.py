@@ -13,7 +13,7 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
-from cascade_delete import apply_cascade_delete, plan_cascade_delete
+from cascade_delete import apply_cascade_delete, plan_cascade_delete, recover_cascade_delete
 from graph_engine import build_graph, compute_insights, get_node_neighbors
 from ingest_extract import extract_file
 from lint_engine import run_lint
@@ -166,8 +166,11 @@ def main(argv: list[str] | None = None) -> int:
 
     # delete
     p_del = sub.add_parser("delete", help="Cascade-delete a raw source (dry-run unless --apply)")
-    p_del.add_argument("source", help="Source path (e.g. raw/sources/paper.pdf)")
-    p_del.add_argument("--apply", action="store_true", help="Actually execute deletion")
+    p_del.add_argument("source", nargs="?", help="Source path (e.g. raw/sources/paper.pdf)")
+    mode = p_del.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true", help="Actually execute deletion")
+    mode.add_argument("--recover", action="store_true", help="Undo an interrupted deletion")
+    p_del.add_argument("--expected-plan", help="Require plan_hash from a prior preview with --apply")
     p_del.add_argument("--no-vector", action="store_true")
     p_del.add_argument("--json", action="store_true")
 
@@ -390,14 +393,19 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "delete":
         try:
-            if args.apply:
-                _emit(apply_cascade_delete(vault, args.source, use_vector=not args.no_vector), as_json)
+            if bool(args.source) == args.recover or (args.expected_plan is not None and not args.apply):
+                raise ValueError("请指定源文件或单独使用 --recover，--expected-plan 只适用于 --apply")
+            if args.recover:
+                _emit(recover_cascade_delete(vault), as_json)
+            elif args.apply:
+                _emit(apply_cascade_delete(vault, args.source, use_vector=not args.no_vector,
+                                           expected_plan=args.expected_plan), as_json)
             else:
                 _emit(plan_cascade_delete(vault, args.source), as_json)
         except ValueError as exc:
             _emit({"error": "InvalidPath", "message": str(exc)}, as_json)
             return 2
-        except (ConflictError, FenceError) as exc:
+        except (ConflictError, FenceError, OSError) as exc:
             _emit({"error": type(exc).__name__, "message": str(exc)}, as_json)
             return 3
         return 0

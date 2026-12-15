@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import yaml
 
@@ -358,7 +358,7 @@ def _matching_pointer_config(vault: Path) -> tuple[Path, dict[str, Any]] | None:
     return None
 
 
-def resolve_runtime_dir(vault: Path, cli_runtime: str | None = None) -> Path:
+def resolve_runtime_dir(vault: Path, cli_runtime: str | None = None, *, create: bool = True) -> Path:
     """Resolve runtime directory without polluting pure Vault when externalized.
 
     Priority: cli_runtime > process override > WIKI_RUNTIME_DIR > matching .wiki-vault.json["runtime_dir"] > vault/.wiki-runtime.
@@ -381,7 +381,8 @@ def resolve_runtime_dir(vault: Path, cli_runtime: str | None = None) -> Path:
                     rt = (base / raw_rt).resolve() if not raw_rt.is_absolute() else raw_rt.resolve()
             if rt is None:
                 rt = vault.resolve() / ".wiki-runtime"
-    rt.mkdir(parents=True, exist_ok=True)
+    if create:
+        rt.mkdir(parents=True, exist_ok=True)
     return rt
 
 
@@ -432,9 +433,9 @@ def manifest_path(vault: Path) -> Path:
     return _runtime_dir(vault) / "manifest.json"
 
 
-def load_manifest(vault: Path) -> dict[str, Any]:
+def load_manifest(vault: Path, *, strict: bool = False) -> dict[str, Any]:
     """Load runtime manifest or return initialized defaults."""
-    p = manifest_path(vault)
+    p = resolve_runtime_dir(vault, create=False) / "manifest.json"
     if not p.is_file():
         return {
             "version": 1,
@@ -444,19 +445,26 @@ def load_manifest(vault: Path) -> dict[str, Any]:
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
         if isinstance(data, dict):
+            if strict and any(not isinstance(data.get(k, {}), dict) for k in ("sources", "media")):
+                raise ConflictError("来源或媒体清单格式错误，请检查 manifest.json")
             data.setdefault("version", 1)
             data.setdefault("ingest_count", 0)
             data.setdefault("sources", {})
             return data
-    except (OSError, json.JSONDecodeError):
-        pass
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise ConflictError("无法读取 manifest.json，请先修复清单") from exc
+    if strict:
+        raise ConflictError("manifest.json 必须是对象")
     return {"version": 1, "ingest_count": 0, "sources": {}}
 
 
-def save_manifest(vault: Path, data: dict[str, Any]) -> None:
+def save_manifest(vault: Path, data: dict[str, Any], *, before_write: Callable[[str], None] | None = None) -> None:
     """Atomically save .wiki-runtime/manifest.json."""
     p = manifest_path(vault)
     text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    if before_write is not None:
+        before_write(text)
     write_text_atomic(p, text)
 
 
@@ -621,7 +629,7 @@ def _infer_page_type(path: Path, meta: dict[str, Any], vault: Path) -> str:
     return "other"
 
 
-def rebuild_index(vault: Path) -> dict[str, Any]:
+def rebuild_index(vault: Path, *, before_write: Callable[[str], None] | None = None) -> dict[str, Any]:
     """Deterministically rebuild wiki/index.md from all content pages under wiki/."""
     pages = iter_content_wiki_pages(vault)
     grouped: dict[str, list[dict[str, str]]] = {t: [] for t, _, _ in WIKI_TYPE_ORDER}
@@ -685,6 +693,8 @@ def rebuild_index(vault: Path) -> dict[str, Any]:
                 "sha256": sha256_text(existing_content),
                 "unchanged": True,
             }
+    if before_write is not None:
+        before_write(content)
     new_sha = write_text_atomic(index_path, content)
     return {
         "index_path": rel_posix(index_path, vault),
