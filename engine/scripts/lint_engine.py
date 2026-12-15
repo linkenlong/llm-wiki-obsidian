@@ -3,12 +3,15 @@ orphans, frontmatter & schema checks, synthesis provenance, and concept duplicat
 
 from __future__ import annotations
 
-from collections import defaultdict
 import re
+from collections import defaultdict
+from datetime import date
 from pathlib import Path
 from typing import Any
 
+from page_gateway import FenceSyntaxError, HEADING_ANCHOR, HTML_START, parse_fenced_page
 from vault_ops import (
+    WIKI_TYPE_ORDER,
     extract_wikilinks,
     iter_content_wiki_pages,
     parse_frontmatter,
@@ -20,9 +23,88 @@ from vault_ops import (
 
 REQUIRED_BASE_FIELDS = ("title", "type", "updated")
 STRICT_SCHEMA_FIELDS = ("title", "type", "status", "created", "updated", "tags", "summary")
-VALID_TYPES = frozenset({"source", "concept", "entity", "synthesis", "comparison", "query"})
+TYPE_FOLDERS = {key: folder for key, _, folder in WIKI_TYPE_ORDER}
 VALID_STATUSES = frozenset({"draft", "review", "mature"})
 _EMBED_RE = re.compile(r"!\[\[([^\[\]\n]+)\]\]")
+_LOCAL_PAGE_LINK = re.compile(
+    r"(?<!!)\[[^\]\n]+\]\((?![ \t]*<?(?:[a-z][\w+.-]*:|/))[ \t]*<?[^)\n>]+\.md(?:#[^)\n>]*)?>?\s*\)", re.I,
+)
+_LOCATOR = re.compile(r"(?<!\[)\[[^\[\]\n#]+\.[\w-]+#[^\[\]\n]+\](?!\]|\()")
+_UNRESOLVED = re.compile(r"待核实|待裁决|尚有分歧|待复核|未(?:说明|注明)[^。\n]{0,20}优先")
+_TAG = re.compile(r"[^\s#/]+(?:/[^\s#/]+)?")
+
+
+def _archived_source(vault: Path, source: str) -> bool:
+    """Accept only canonical Vault paths that resolve inside the original archive."""
+    parts = source.split("/")
+    if parts[:2] != ["raw", "sources"] or len(parts) < 3 or any(
+        p in {"", ".", ".."} or ":" in p for p in parts
+    ):
+        return False
+    try:
+        root = vault.resolve() / "raw" / "sources"
+        target = root.joinpath(*parts[2:]).resolve()
+        return target.is_relative_to(root) and target.is_file()
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def _aliases(meta: dict[str, Any]) -> list[str]:
+    value = meta.get("aliases")
+    if isinstance(value, str):
+        return [value]
+    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+
+def _extra_schema_issues(meta: dict[str, Any], path: str, ptype: str, body: str) -> list[str]:
+    issues = []
+    folder = TYPE_FOLDERS.get(ptype)
+    if folder and not path.startswith(folder + "/"):
+        issues.append(f"type_path:{ptype} -> {folder}/")
+    for key, value in meta.items():
+        if isinstance(value, dict):
+            issues.append(f"nested_dict:{key}")
+        if isinstance(value, list) and any(isinstance(v, (list, dict)) for v in value):
+            issues.append(f"nested_list:{key} -> use a flat list")
+        if key in ("aliases", "tags", "sources") and (
+            not isinstance(value, list) or any(not isinstance(v, str) or not v.strip() for v in value)
+        ):
+            issues.append(f"invalid_list:{key} -> use a list of nonempty strings")
+    tags = meta.get("tags")
+    if isinstance(tags, list):
+        for tag in tags:
+            if isinstance(tag, str) and not _TAG.fullmatch(tag):
+                issues.append(f"invalid_tag:{tag} -> 主题 or 领域/主题")
+    for key in ("created", "updated"):
+        if key not in meta:
+            continue
+        value = str(meta[key])
+        try:
+            valid = date.fromisoformat(value).isoformat() == value
+        except ValueError:
+            valid = False
+        if not valid:
+            issues.append(f"invalid_date:{key} -> YYYY-MM-DD")
+    if HEADING_ANCHOR in body or HTML_START in body:
+        try:
+            # Already split the YAML above. Do not parse a leading body separator as a second header.
+            body = parse_fenced_page("\n" + body).ai_zone
+        except FenceSyntaxError as exc:
+            issues.append(f"human_fence:{exc}")
+            return issues
+    prose = strip_code_spans(body)
+    if _LOCAL_PAGE_LINK.search(prose):
+        issues.append("relative_page_link -> use [[页面名]] or [[页面名|显示文本]]")
+    if not ptype:
+        ptype = next((key for key, prefix in TYPE_FOLDERS.items() if path.startswith(prefix + "/")), "")
+    if ptype in ("synthesis", "comparison"):
+        sources = meta.get("sources")
+        if isinstance(sources, list) and len(sources) > 1 and meta.get("status") != "review":
+            if _UNRESOLVED.search(prose):
+                issues.append("possible_conflict -> check evidence for status: review")
+        if "raw/sources/" in prose and not _LOCATOR.search(prose):
+            issues.append("missing_locator -> cite [文件名#章节名] or [文件名#pN]")
+    return issues
 
 
 def _extract_embeds(text: str) -> list[str]:
@@ -49,12 +131,14 @@ def run_lint(vault: Path, check_duplicates: bool = False) -> dict[str, Any]:
     for page in pages:
         rel = rel_posix(page, vault)
         text = read_text_utf8(page)
-        meta, body = parse_frontmatter(text)
+        try:
+            meta, body = parse_frontmatter(text)
+        except (ValueError, OverflowError):
+            # PyYAML can raise ValueError for impossible unquoted timestamps.
+            meta, body = {}, text
         title = str(meta.get("title") or "").strip()
-        aliases = meta.get("aliases") or []
-        if isinstance(aliases, str):
-            aliases = [aliases]
-        for key in (page.stem, title, *[str(a) for a in aliases]):
+        aliases = _aliases(meta)
+        for key in (page.stem, title, *aliases):
             k = key.strip().lower()
             if k and k not in lookup:
                 lookup[k] = rel
@@ -105,40 +189,49 @@ def run_lint(vault: Path, check_duplicates: bool = False) -> dict[str, Any]:
         sources_val = meta.get("sources")
         sources_norm: list[str] = []
         if isinstance(sources_val, list):
-            sources_norm = [str(s).strip().replace("\\", "/") for s in sources_val if str(s).strip()]
+            sources_norm = [
+                s.strip().replace("\\", "/") for s in sources_val if isinstance(s, str) and s.strip()
+            ]
 
-        if ptype != "query":
-            if not isinstance(sources_val, list) or not sources_norm:
-                missing.append("sources")
-            for s_norm in sources_norm:
-                referenced_sources.add(s_norm)
-                if not (vault / s_norm).is_file():
-                    missing_source_files.append({"path": src_path, "missing_source": s_norm})
-        else:
-            for s_norm in sources_norm:
-                referenced_sources.add(s_norm)
+        invalid_sources = []
+        if ptype != "query" and not sources_norm:
+            missing.append("sources")
+        for source in sources_norm:
+            if ptype == "query" or _archived_source(vault, source):
+                referenced_sources.add(source)
+            else:
+                invalid_sources.append(source)
+                missing_source_files.append({"path": src_path, "missing_source": source})
 
         if missing:
             missing_frontmatter.append({"path": src_path, "missing_fields": missing})
 
         # Non-blocking strict schema audit
-        warn_issues: list[str] = []
+        warn_issues = _extra_schema_issues(meta, src_path, ptype, rec["body"])
+        if not meta and rec["body"].startswith("---"):
+            warn_issues.append("invalid_frontmatter -> check YAML and YYYY-MM-DD dates")
+        if invalid_sources or "sources" in missing:
+            warn_issues.append("sources -> use existing raw/sources/<file> paths")
         for sf in STRICT_SCHEMA_FIELDS:
             val = meta.get(sf)
             if val is None or val == "" or val == []:
                 warn_issues.append(f"missing:{sf}")
-        if ptype and ptype not in VALID_TYPES:
+        if ptype and ptype not in TYPE_FOLDERS:
             warn_issues.append(f"invalid_type:{ptype}")
         if status and status not in VALID_STATUSES:
             warn_issues.append(f"invalid_status:{status}")
-        for k, v in meta.items():
-            if isinstance(v, dict):
-                warn_issues.append(f"nested_dict:{k}")
         if warn_issues:
             schema_warnings.append({"path": src_path, "issues": warn_issues})
 
         linked_statuses: list[str] = []
         for target in rec["links"]:
+            if target.startswith("raw/sources/"):
+                found = _archived_source(vault, target)
+                if not found and not target.lower().endswith(".md"):
+                    found = _archived_source(vault, target + ".md")
+                if not found:
+                    broken_wikilinks.append({"source": src_path, "target": target})
+                continue
             t_lower = target.strip().lower()
             t_stem = Path(target).stem.strip().lower()
             resolved = lookup.get(t_lower) or lookup.get(t_stem)
@@ -175,7 +268,9 @@ def run_lint(vault: Path, check_duplicates: bool = False) -> dict[str, Any]:
                         captionless_embeds.append({"path": src_path, "embed": emb_target})
 
         if ptype in ("synthesis", "comparison"):
-            has_valid_primary = bool(sources_norm) and all((vault / s).is_file() for s in sources_norm)
+            has_valid_primary = (
+                bool(sources_norm) and not invalid_sources and len(sources_norm) == len(sources_val)
+            )
             only_drafts = bool(linked_statuses) and all(st == "draft" for st in linked_statuses)
             if not has_valid_primary or only_drafts:
                 synthesis_provenance_warnings.append({
@@ -208,10 +303,8 @@ def run_lint(vault: Path, check_duplicates: bool = False) -> dict[str, Any]:
     key_to_pages: dict[str, list[str]] = defaultdict(list)
     for r in non_source:
         meta = r["meta"]
-        aliases = meta.get("aliases") or []
-        if isinstance(aliases, str):
-            aliases = [aliases]
-        for cand in (r["stem"], str(meta.get("title") or ""), *[str(a) for a in aliases]):
+        aliases = _aliases(meta)
+        for cand in (r["stem"], str(meta.get("title") or ""), *aliases):
             norm_k = "".join(ch for ch in cand.lower().strip() if ch.isalnum())
             if norm_k:
                 key_to_pages[norm_k].append(r["path"])
