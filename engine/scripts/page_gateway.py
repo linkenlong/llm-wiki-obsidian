@@ -198,7 +198,7 @@ def parse_fenced_page(text: str, scheme: FenceScheme = "heading_eof") -> ParsedP
     )
 
 
-def _atomic_write_exact(path: Path, content: str) -> str:
+def _atomic_write_exact(path: Path, content: str, previous: str | None) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
     encoded = content.encode("utf-8")
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp_gw_", suffix=".md", dir=str(path.parent))
@@ -208,7 +208,23 @@ def _atomic_write_exact(path: Path, content: str) -> str:
             f.write(encoded)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_path, path)
+        # Serialize the final check and replace across cooperating gateway writers.
+        # External editors do not take this lock, so re-read after staging.
+        lock = path.with_name(f".{path.name}.write.lock")
+        try:
+            lock.touch(exist_ok=False)
+        except FileExistsError as exc:
+            raise ConflictError(f"页面正在写入，请重新读取后重试：{path.name}") from exc
+        try:
+            try:
+                current = read_text_utf8(path)
+            except FileNotFoundError:
+                current = None
+            if current != previous:
+                raise ConflictError(f"写入期间页面已变更，请重新读取：{path.name}")
+            os.replace(tmp_path, path)
+        finally:
+            lock.unlink(missing_ok=True)
     except BaseException:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
@@ -248,22 +264,25 @@ class PageGateway:
         warnings: list[str] = []
         restored = False
 
-        if path.exists():
-            disk_raw = read_text_utf8(path)
-            disk_parsed = parse_fenced_page(disk_raw, self.scheme)
-            if expected_hash is not None:
-                actual_hash = (
-                    disk_parsed.raw_sha256
-                    if self.lock_mode == "strict_raw"
-                    else disk_parsed.canonical_sha256
-                )
-                if actual_hash != expected_hash:
-                    raise ConflictError(
-                        f"检测到并发修改冲突（{path.name} / {self.lock_mode}）："
-                        f"预期 {expected_hash[:12]}，实际 {actual_hash[:12]}。"
-                    )
-        else:
+        if expected_hash is None:
+            if path.exists():
+                raise ConflictError(f"更新已有页面必须先读取并提供 --expected-hash：{path.name}")
             disk_parsed = None
+        else:
+            try:
+                disk_parsed = self.read_page(path)
+            except FileNotFoundError as exc:
+                raise ConflictError(f"待更新页面已不存在：{path.name}") from exc
+            actual_hash = (
+                disk_parsed.raw_sha256
+                if self.lock_mode == "strict_raw"
+                else disk_parsed.canonical_sha256
+            )
+            if actual_hash != expected_hash:
+                raise ConflictError(
+                    f"检测到并发修改冲突（{path.name} / {self.lock_mode}）："
+                    f"预期 {expected_hash[:12]}，实际 {actual_hash[:12]}。"
+                )
 
         prop_parsed = parse_fenced_page(proposed_text, self.scheme)
         final_text = proposed_text
@@ -316,8 +335,8 @@ class PageGateway:
                     f"页面正文异常大幅缩水（{old_len} -> {new_len} 字符），已熔断拦截。"
                 )
 
-        new_raw_sha = _atomic_write_exact(path, final_text)
         final_parsed = parse_fenced_page(final_text, self.scheme)
+        new_raw_sha = _atomic_write_exact(path, final_text, disk_parsed.raw_text if disk_parsed else None)
         return {
             "written": True,
             "raw_sha256": new_raw_sha,

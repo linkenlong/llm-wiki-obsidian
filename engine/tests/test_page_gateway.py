@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -44,6 +45,85 @@ def _make_doc(ai_body: str, human_body: str = "", *, eol: str = "\n", with_fence
     if not with_fence:
         return f"{fm_block}{ai_body}{eol}"
     return f"{fm_block}{ai_body}{eol * 2}{HTML_START}{eol}{HEADING_ANCHOR}{eol * 2}{human_body}{eol}"
+
+
+def test_create_and_update_have_distinct_preconditions(tmp_path: Path) -> None:
+    page = tmp_path / "new.md"
+    gateway = PageGateway()
+    doc = _make_doc("原文", "人工批注")
+    created = gateway.write_page(page, doc)
+    with pytest.raises(ConflictError):
+        gateway.write_page(page, doc.replace("原文", "覆盖"))
+    assert page.read_bytes() == doc.encode()
+
+    page.unlink()
+    with pytest.raises(ConflictError):
+        gateway.write_page(page, doc, expected_hash=created["canonical_sha256"])
+    assert not page.exists()
+
+
+def test_busy_writer_keeps_its_lock_and_other_writers_can_retry(tmp_path: Path) -> None:
+    page = tmp_path / "page.md"
+    gateway = PageGateway()
+    doc = _make_doc("原文", "人工批注")
+    version = gateway.write_page(page, doc)["canonical_sha256"]
+    lock = tmp_path / ".page.md.write.lock"
+    lock.touch()
+    update = doc.replace("原文", "更新")
+    with pytest.raises(ConflictError):
+        gateway.write_page(page, update, expected_hash=version)
+    assert set(tmp_path.iterdir()) == {page, lock}
+    assert page.read_bytes() == doc.encode()
+    lock.unlink()
+    gateway.write_page(page, update, expected_hash=version)
+    assert page.read_bytes() == update.encode()
+    assert not lock.exists()
+
+
+@pytest.mark.parametrize("create", [True, False])
+def test_concurrent_save_during_staging_preserves_new_notes(tmp_path: Path, monkeypatch, create: bool) -> None:
+    page = tmp_path / "page.md"
+    gateway = PageGateway()
+    doc = _make_doc("原文", "人工批注")
+    version = None if create else gateway.write_page(page, doc)["canonical_sha256"]
+    edited = doc + "新增批注\n"
+    fsync = os.fsync
+
+    def save_external_edit(fd: int) -> None:
+        fsync(fd)
+        page.write_bytes(edited.encode())
+
+    monkeypatch.setattr(os, "fsync", save_external_edit)
+    with pytest.raises(ConflictError):
+        gateway.write_page(page, doc.replace("原文", "更新"), expected_hash=version)
+    assert page.read_bytes() == edited.encode()
+    assert list(tmp_path.iterdir()) == [page]
+
+
+@pytest.mark.parametrize("mode", ["--file", "--stdin"])
+def test_cli_preserves_crlf_and_requires_hash(tmp_path: Path, mode: str) -> None:
+    for folder in ("wiki/concepts", "raw/sources", "raw/extracted"):
+        (tmp_path / folder).mkdir(parents=True)
+    (tmp_path / "wiki/SCHEMA.md").write_bytes(b"# Schema\n")
+    target = "wiki/concepts/crlf.md"
+    page = tmp_path / target
+    original = _make_doc("原文", "批注\r\n第二行", eol="\r\n")
+    page.write_bytes(original.encode())
+    proposal = original.replace("原文", "更新").encode()
+    cmd = [sys.executable, str(SCRIPTS_DIR / "wiki_cli.py"), "--vault", str(tmp_path),
+           "page", "write", target, "--json", mode]
+    if mode == "--file":
+        src = tmp_path / "proposal.md"
+        src.write_bytes(proposal)
+        cmd.append(str(src))
+    version = PageGateway().read_page(page).canonical_sha256
+    result = subprocess.run(cmd + ["--expected-hash", version], input=proposal, capture_output=True)
+    assert result.returncode == 0, result.stdout
+    assert page.read_bytes() == proposal
+    rejected = subprocess.run(cmd, input=proposal, capture_output=True)
+    assert rejected.returncode == 3
+    assert json.loads(rejected.stdout)["error"] == "ConflictError"
+    assert page.read_bytes() == proposal
 
 
 def test_concurrency_yaml_canonical_vs_strict_raw(tmp_path: Path) -> None:

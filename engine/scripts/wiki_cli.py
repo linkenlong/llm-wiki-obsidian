@@ -128,7 +128,7 @@ def main(argv: list[str] | None = None) -> int:
     p_pg_write.add_argument("page_path", help="Relative path inside vault (e.g. wiki/concepts/foo.md)")
     p_pg_write.add_argument("--file", help="Read proposed Markdown content from UTF-8 file")
     p_pg_write.add_argument("--stdin", action="store_true", help="Read proposed Markdown content from stdin")
-    p_pg_write.add_argument("--expected-hash", help="Expected hash from prior `page read`")
+    p_pg_write.add_argument("--expected-hash", help="Required for updates (from `page read`), omit for creation")
     p_pg_write.add_argument("--lock-mode", choices=("yaml_canonical", "strict_raw"), default="yaml_canonical")
     p_pg_write.add_argument("--auto-restore", action="store_true", help="Force-restore human zone instead of rejecting")
     p_pg_write.add_argument("--allow-shrink", action="store_true", help="Allow >50%% AI content shrink")
@@ -315,9 +315,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.page_cmd == "write":
             if args.file:
-                proposed = Path(args.file).read_text(encoding="utf-8")
+                proposed = Path(args.file).read_bytes().decode("utf-8-sig")
             elif args.stdin:
-                proposed = sys.stdin.read()
+                proposed = sys.stdin.buffer.read().decode("utf-8-sig")
             else:
                 _emit({"error": "MissingContent", "message": "请提供 --file 或 --stdin"}, as_json)
                 return 2
