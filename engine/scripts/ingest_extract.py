@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import tempfile
 import warnings
+from importlib import metadata
 from pathlib import Path
 from typing import Any
 
@@ -431,15 +432,56 @@ def _extract_media(path: Path, vault: Path) -> str:
     ])
 
 
-def _find_existing_cache_by_sha(extracted_dir: Path, digest: str) -> Path | None:
-    """Return an existing extracted cache matching SHA-256 even if the source filename changed."""
-    if not extracted_dir.is_dir():
-        return None
-    for ef in sorted(extracted_dir.glob("*.md")):
-        meta, _ = parse_frontmatter(read_text_utf8(ef))
-        if str(meta.get("sha256") or "") == digest:
-            return ef
-    return None
+def _extraction_profile(ext: str, pdf_backend: str, use_ocr: bool) -> dict[str, Any]:
+    """Only include options that affect the extracted text, never review renders."""
+    packages = {
+        ".docx": ["python-docx"], ".pptx": ["python-pptx"], ".xlsx": ["openpyxl"],
+        ".xls": ["xlrd"], ".ods": ["odfpy"],
+        ".epub": ["ebooklib", "beautifulsoup4"], ".mobi": ["mobi", "beautifulsoup4"],
+    }.get(ext, [])
+    if ext == ".pdf":
+        packages = ["mineru"] if pdf_backend == "mineru" else ["pymupdf4llm", "pymupdf"]
+    elif ext in IMAGE_EXTS and ext != ".svg":
+        packages = ["Pillow"]
+    elif ext in HTML_EXTS:
+        packages = ["beautifulsoup4"]
+
+    # Bump the revision when the engine's own extraction rules change.
+    profile: dict[str, Any] = {"revision": 1, "extension": ext}
+    if ext == ".pdf":
+        profile["pdf_backend"] = "mineru" if pdf_backend == "mineru" else "pymupdf"
+    if "pymupdf4llm" in packages or "Pillow" in packages:
+        profile["use_ocr"] = use_ocr
+        if use_ocr:
+            packages.extend(["rapidocr-onnxruntime", "rapidocr"])
+    for package in packages:
+        try:
+            profile[package] = metadata.version(package)
+        except metadata.PackageNotFoundError:
+            profile[package] = "unknown"
+    return profile
+
+
+def _cache_slot(preferred: Path, digest: str, fmt: str) -> tuple[Path, dict[str, Any], str]:
+    """Reuse a renamed source's slot, but never overwrite a short-hash collision."""
+    def matches(meta: dict[str, Any]) -> bool:
+        return meta.get("sha256") == digest and meta.get("format") == fmt
+
+    if preferred.is_file():
+        meta, body = parse_frontmatter(read_text_utf8(preferred))
+        if matches(meta):
+            return preferred, meta, body
+    for path in sorted(preferred.parent.glob("*.md")):
+        if path != preferred:
+            meta, body = parse_frontmatter(read_text_utf8(path))
+            if matches(meta):
+                return path, meta, body
+    candidate = preferred
+    suffix = 1
+    while candidate.exists():
+        candidate = preferred.with_name(f"{preferred.stem}-{suffix}.md")
+        suffix += 1
+    return candidate, {}, ""
 
 
 def extract_file(
@@ -461,15 +503,11 @@ def extract_file(
     slug = f"{_safe_slug(src.stem)}-{digest[:8]}"
     extracted_dir = vault / "raw" / "extracted"
     extracted_dir.mkdir(parents=True, exist_ok=True)
-    cache_path = extracted_dir / f"{slug}.md"
-    if not cache_path.is_file():
-        by_sha = _find_existing_cache_by_sha(extracted_dir, digest)
-        if by_sha is not None:
-            cache_path = by_sha
-
-    if cache_path.is_file() and not force:
-        cached_text = read_text_utf8(cache_path)
-        meta, body = parse_frontmatter(cached_text)
+    ext = src.suffix.lower()
+    fmt = ext.lstrip(".") or "text"
+    profile = _extraction_profile(ext, pdf_backend, use_ocr)
+    cache_path, meta, body = _cache_slot(extracted_dir / f"{slug}.md", digest, fmt)
+    if not force and meta.get("extraction_profile") == profile:
         char_count = int(meta.get("char_count", len(body)))
         rendered_files: list[str] = []
         if render_pages and src.suffix.lower() == ".pdf":
@@ -489,7 +527,16 @@ def extract_file(
             "rendered_pages": rendered_files,
         }
 
-    ext = src.suffix.lower()
+    # A duplicate in inbox may be skipped during archive. Keep the original reference
+    # on refresh only when the archived source still matches this file.
+    requested = rel_posix(src, vault)
+    old_source = str(meta.get("source_file") or "").replace("\\", "/")
+    if old_source.startswith("raw/sources/") and requested.startswith("inbox/"):
+        archived = (vault / old_source).resolve()
+        if (archived.is_relative_to(vault.resolve() / "raw" / "sources")
+                and archived.suffix.lower() == ext and archived.is_file() and sha256_file(archived) == digest):
+            src = archived
+    slug = cache_path.stem
     extra_meta: dict[str, Any] = {
         "ocr_pages": [],
         "visual_review_pages": [],
@@ -543,10 +590,11 @@ def extract_file(
         raise ValueError(f"暂不支持的文件格式：{ext or '<无扩展名>'}（{src.name}）")
 
     char_count = len(body)
-    meta: dict[str, Any] = {
+    meta = {
         "source_file": rel_posix(src, vault),
         "sha256": digest,
-        "format": ext.lstrip(".") or "text",
+        "format": fmt,
+        "extraction_profile": profile,
         "extractor": extra_meta.get("extractor", "unknown"),
         "char_count": char_count,
         "extracted_at": now_iso_local(),
@@ -561,7 +609,7 @@ def extract_file(
     write_text_atomic(cache_path, render_frontmatter(meta, body))
 
     return {
-        "source_path": meta["source_file"],
+        "source_path": requested,
         "extracted_path": rel_posix(cache_path, vault),
         "sha256": digest,
         "cache_hit": False,

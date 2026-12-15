@@ -217,7 +217,7 @@ def _collect_indexable_docs(vault: Path) -> list[dict[str, str]]:
                         "aliases": "",
                         "summary": "",
                         "content": piece,
-                        "sha256": sha256_text(f"{pno}\x00{piece}"),
+                        "sha256": sha256_text(f"{src_name}\x00{pno}\x00{piece}"),
                         "scope": "extracted",
                         "updated": ext_at,
                     })
@@ -231,7 +231,7 @@ def _collect_indexable_docs(vault: Path) -> list[dict[str, str]]:
                         "aliases": "",
                         "summary": "",
                         "content": piece,
-                        "sha256": sha256_text(f"{s_idx}\x00{piece}"),
+                        "sha256": sha256_text(f"{src_name}\x00{s_idx}\x00{piece}"),
                         "scope": "extracted",
                         "updated": ext_at,
                     })
@@ -333,9 +333,10 @@ def update_search_index(
                         f"{d['title']}\n{d['summary']}\n{d['content'][:8000]}"
                         for d in to_embed
                     ]
-                    matrix = active_embedder.embed(texts)
-                    for d, vec in zip(to_embed, matrix):
-                        vec_f32 = np.asarray(vec, dtype=np.float32)
+                    matrix = np.asarray(active_embedder.embed(texts), dtype=np.float32)
+                    if matrix.ndim != 2 or matrix.shape[0] != len(texts) or not matrix.shape[1]:
+                        raise ValueError(f"Expected {len(texts)} embedding rows, got {matrix.shape}")
+                    for d, vec_f32 in zip(to_embed, matrix):
                         conn.execute(
                             """
                             INSERT OR REPLACE INTO doc_vectors(path, sha256, model, dim, vec)
@@ -438,13 +439,15 @@ def _vector_search(
     limit: int,
     embedder: Embedder,
 ) -> tuple[list[dict[str, Any]], str]:
-    scope_clause = "" if scope == "all" else "WHERE d.scope = ?"
-    params: tuple[Any, ...] = () if scope == "all" else (scope,)
+    # A failed or --no-vector refresh can leave a previous embedding at the same path.
+    scope_clause = "" if scope == "all" else "AND d.scope = ?"
+    params = (embedder.model_name,) if scope == "all" else (embedder.model_name, scope)
     rows = conn.execute(
         f"""
         SELECT d.path, d.title, d.doc_type, d.summary, d.content, d.scope, v.dim, v.vec
         FROM doc_vectors v
-        JOIN docs d ON d.path = v.path
+        JOIN docs d ON d.path = v.path AND d.sha256 = v.sha256
+        WHERE v.model = ?
         {scope_clause}
         """,
         params,
